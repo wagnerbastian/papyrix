@@ -1,0 +1,5 @@
+# Domain anpassen. Caddy besorgt das HTTPS-Zertifikat automatisch.
+papyrix.example.de {
+	encode gzip
+	reverse_proxy 127.0.0.1:8800
+}
