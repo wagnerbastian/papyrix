@@ -1,0 +1,19 @@
+# build output
+/target/
+
+# local test runs and screenshots (may contain settings, keys and private documents)
+/testrun/
+/shots/
+
+# settings and secrets that must never be uploaded
+einstellungen.json
+verbindung.json
+*.env
+.env*
+
+# editor and system files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
