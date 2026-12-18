@@ -510,7 +510,7 @@ impl Library {
 
     /// Copies (or moves) a file into the storage inbox and registers it as pending.
     /// `viewer` is the person uploading: only their own and shared documents count as "already there".
-    pub fn import_file(&mut self, storage: &Path, src: &Path, move_file: bool, viewer: Option<&str>) -> Result<u64, String> {
+    pub fn import_file(&mut self, storage: &Path, src: &Path, move_file: bool, viewer: Option<&str>, private: bool) -> Result<u64, String> {
         let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
         let hash = hash_bytes(&bytes);
         let dupe = self
@@ -544,7 +544,9 @@ impl Library {
             .unwrap_or_else(|| "dokument".into());
         let id = self.next_id.max(1);
         self.next_id = id + 1;
-        let rel = format!("_eingang/{id}_{}", sanitize(&name));
+        let owner = viewer.unwrap_or_default();
+        let preferred = crate::storage::for_owner(owner, &format!("_eingang/{id}_{}", sanitize(&name)));
+        let rel = crate::storage::available_path(storage, preferred, "");
         let dest = storage.join(&rel);
         std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
@@ -565,6 +567,8 @@ impl Library {
             status: Status::Pending,
             hash,
             size: bytes.len() as u64,
+            owner: owner.into(),
+            private: private && !owner.is_empty(),
             fresh: true,
             ..Default::default()
         });
@@ -579,13 +583,8 @@ impl Library {
         if rel.trim().is_empty() {
             rel = format!("{}", doc.id);
         }
-        let base = rel.clone();
-        let mut candidate = format!("{base}.{ext}");
-        let mut n = 2;
-        while candidate != doc.file && storage.join(&candidate).exists() {
-            candidate = format!("{base} ({n}).{ext}");
-            n += 1;
-        }
+        let preferred = crate::storage::filing_path(&doc.owner, &format!("{rel}.{ext}"));
+        let candidate = crate::storage::available_path(storage, preferred, &doc.file);
         if candidate == doc.file {
             return Ok(());
         }
@@ -599,13 +598,7 @@ impl Library {
             let _ = std::fs::remove_file(&from);
         }
         // Remove now-empty folders left behind.
-        let mut dir = from.parent().map(|p| p.to_path_buf());
-        while let Some(d) = dir {
-            if d == storage || std::fs::remove_dir(&d).is_err() {
-                break;
-            }
-            dir = d.parent().map(|p| p.to_path_buf());
-        }
+        crate::storage::remove_empty_dirs(storage, &from);
         if let Some(d) = self.doc_mut(id) {
             d.file = candidate;
         }
@@ -626,7 +619,7 @@ pub fn render_template(template: &str, doc: &Document) -> String {
         .replace("{tag}", &or(doc.tags.first().map(|s| s.as_str()).unwrap_or(""), "ohne-Tag"))
         .replace("{id}", &doc.id.to_string());
     out.split('/')
-        .map(|p| p.trim().trim_matches('.'))
+        .map(|p| sanitize(p).trim_matches(['.', ' ']).to_string())
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("/")
@@ -764,7 +757,7 @@ pub struct Settings {
     pub mail_pass: String,
     pub mail_folder: String,
     pub mail_interval_min: u64,
-    /// Owner assigned to documents arriving by mail.
+    /// Owner for mail attachments without a unique sender-to-account match.
     pub mail_owner: String,
     /// New documents of a family member are private (only visible to them).
     pub default_private: bool,

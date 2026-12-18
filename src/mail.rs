@@ -1,11 +1,12 @@
 //! Minimal IMAP client (TLS, port 993): fetches unread mails and imports their
 //! PDF / image attachments. Mails are marked as read afterwards.
 
-use crate::engine::Shared;
+use crate::engine::{Core, Shared};
 use crate::model::Settings;
-use mail_parser::{MessageParser, MimeHeaders};
+use mail_parser::{Message, MessageParser, MimeHeaders};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -117,6 +118,56 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+fn attachment_owner<'a>(settings: &'a Settings, msg: &Message<'_>) -> Option<&'a str> {
+    let fallback = settings.mail_owner.trim();
+    let fallback = (!fallback.is_empty()).then_some(fallback);
+    let Some(from) = msg.from() else { return fallback };
+    let mut senders = from.iter();
+    let sender = senders.next().and_then(|addr| addr.address()).map(str::trim);
+    let Some(sender) = sender.filter(|s| !s.is_empty()) else { return fallback };
+    if senders.next().is_some() {
+        return fallback;
+    }
+
+    let mut accounts = settings.users.iter().filter(|u| u.email.trim().eq_ignore_ascii_case(sender));
+    match (accounts.next(), accounts.next()) {
+        (Some(account), None) => Some(account.name.as_str()),
+        _ => fallback,
+    }
+}
+
+fn import_attachments(core: &mut Core, msg: &Message<'_>, tmp: &Path, uid: u64) -> usize {
+    let owner = attachment_owner(&core.settings, msg).map(str::to_owned);
+    let subject = msg.subject().unwrap_or("(ohne Betreff)");
+    let from = msg.from().and_then(|a| a.first()).and_then(|a| a.name().or(a.address())).unwrap_or("");
+    let mut imported = 0;
+    for (i, part) in msg.attachments().enumerate() {
+        let name = part.attachment_name().unwrap_or("anhang");
+        let lower = name.to_lowercase();
+        let ct = part.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or(""))).unwrap_or_default();
+        let ok_ext = [".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"].iter().any(|e| lower.ends_with(e));
+        if !(ok_ext || ct.eq_ignore_ascii_case("application/pdf")) {
+            continue;
+        }
+        let mut fname = crate::model::sanitize(name);
+        if !fname.contains('.') {
+            fname.push_str(".pdf");
+        }
+        let path = tmp.join(format!("{uid}_{i}_{fname}"));
+        if std::fs::write(&path, part.contents()).is_err() {
+            continue;
+        }
+        if let Ok(id) = core.import_as(&path, true, owner.as_deref()) {
+            if let Some(d) = core.lib.doc_mut(id) {
+                d.source = format!("E-Mail von {from}: {subject}");
+            }
+            core.save();
+            imported += 1;
+        }
+    }
+    imported
+}
+
 /// Fetches unread mails. Returns (mails looked at, attachments imported).
 pub fn fetch(shared: &Shared) -> Result<(usize, usize), String> {
     let s: Settings = shared.lock().unwrap().settings.clone();
@@ -134,52 +185,20 @@ pub fn fetch(shared: &Shared) -> Result<(usize, usize), String> {
         .filter_map(|l| l.strip_prefix("* SEARCH"))
         .flat_map(|r| r.split_whitespace().filter_map(|x| x.parse().ok()).collect::<Vec<u64>>())
         .collect();
-    let tmp = std::env::temp_dir().join(format!("ablage-mail-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let tmp = std::env::temp_dir().join(format!("ablage-mail-{}", crate::model::random_token(12)));
+    std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
     let mut imported = 0;
     for uid in &uids {
-        let (_, lits) = imap.cmd(&format!("UID FETCH {uid} BODY.PEEK[]"))?;
+        let lits = match imap.cmd(&format!("UID FETCH {uid} BODY.PEEK[]")) {
+            Ok((_, lits)) => lits,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        };
         let Some(raw) = lits.into_iter().max_by_key(|l| l.len()) else { continue };
         let Some(msg) = MessageParser::default().parse(&raw) else { continue };
-        let subject = msg.subject().unwrap_or("(ohne Betreff)").to_string();
-        let from = msg
-            .from()
-            .and_then(|a| a.first())
-            .map(|a| a.name().or(a.address()).unwrap_or("").to_string())
-            .unwrap_or_default();
-        for (i, part) in msg.attachments().enumerate() {
-            let name = part.attachment_name().unwrap_or("anhang").to_string();
-            let lower = name.to_lowercase();
-            let ct = part
-                .content_type()
-                .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")))
-                .unwrap_or_default()
-                .to_lowercase();
-            let ok_ext = [".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"].iter().any(|e| lower.ends_with(e));
-            if !(ok_ext || ct == "application/pdf") {
-                continue;
-            }
-            let mut fname = crate::model::sanitize(&name);
-            if !fname.to_lowercase().contains('.') {
-                fname.push_str(".pdf");
-            }
-            let path = tmp.join(format!("{uid}_{i}_{fname}"));
-            if std::fs::write(&path, part.contents()).is_err() {
-                continue;
-            }
-            let mut core = shared.lock().unwrap();
-            if let Ok(id) = core.import(&path, true) {
-                let owner = core.settings.mail_owner.clone();
-                let private = core.settings.default_private && !owner.is_empty();
-                if let Some(d) = core.lib.doc_mut(id) {
-                    d.source = format!("E-Mail von {from}: {subject}");
-                    d.owner = owner;
-                    d.private = private;
-                }
-                core.save();
-                imported += 1;
-            }
-        }
+        imported += import_attachments(&mut shared.lock().unwrap(), &msg, &tmp, *uid);
         let _ = imap.cmd(&format!("UID STORE {uid} +FLAGS (\\Seen)"));
     }
     let _ = imap.cmd("LOGOUT");
@@ -217,5 +236,59 @@ pub fn run_and_log(shared: &Shared) {
         Ok((0, _)) => c.log("E-Mail: keine neuen Nachrichten", false),
         Ok((m, a)) => c.log(format!("E-Mail: {m} neue Nachrichten, {a} Anhänge übernommen"), false),
         Err(e) => c.log(format!("E-Mail-Abruf: {e}"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{random_token, User};
+    use std::fs;
+
+    fn account(name: &str, email: &str) -> User {
+        User { name: name.into(), email: email.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn ambiguous_and_unknown_senders_use_the_configured_fallback() {
+        let mut settings = Settings {
+            mail_owner: "Eingang".into(),
+            users: vec![account("Anna", "anna@example.org"), account("Bob", "bob@example.org")],
+            ..Default::default()
+        };
+        let parser = MessageParser::default();
+        let unknown = parser.parse(b"From: unknown@example.org\r\nTo: anna@example.org\r\nReply-To: bob@example.org\r\n\r\n").unwrap();
+        assert_eq!(attachment_owner(&settings, &unknown), Some("Eingang"));
+        let multiple = parser.parse(b"From: anna@example.org, bob@example.org\r\n\r\n").unwrap();
+        assert_eq!(attachment_owner(&settings, &multiple), Some("Eingang"));
+        let sender = parser.parse(b"From: ANNA@example.org\r\n\r\n").unwrap();
+        assert_eq!(attachment_owner(&settings, &sender), Some("Anna"));
+        settings.users[1].email = "anna@example.org".into();
+        settings.mail_owner.clear();
+        assert_eq!(attachment_owner(&settings, &sender), None);
+    }
+
+    #[test]
+    fn attachment_is_imported_into_the_matching_accounts_folder() {
+        let raw = b"From: Bob <ANNA@example.org>\r\nTo: archiv@example.org\r\nSubject: Rechnung\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=rechnung.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n--test--\r\n";
+        let msg = MessageParser::default().parse(raw).unwrap();
+        let root = std::env::temp_dir().join(format!("ablage-mail-test-{}", random_token(12)));
+        let staging = root.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let mut core = Core::new(Settings {
+            storage_dir: root.to_string_lossy().into(),
+            mail_owner: "Bob".into(),
+            default_private: true,
+            users: vec![account("Anna", "anna@example.org"), account("Bob", "bob@example.org")],
+            ..Default::default()
+        });
+        assert_eq!(import_attachments(&mut core, &msg, &staging, 1), 1);
+        let doc = &core.lib.documents[0];
+        assert_eq!(doc.owner, "Anna");
+        assert!(doc.visible_to(Some("Anna")));
+        assert!(!doc.visible_to(Some("Bob")));
+        assert!(doc.file.starts_with("_benutzer/konto-anna/"));
+        assert_eq!(fs::read(root.join(&doc.file)).unwrap(), b"%PDF-1.4");
+        fs::remove_dir_all(root).unwrap();
     }
 }

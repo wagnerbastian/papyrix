@@ -135,6 +135,7 @@ struct App {
     tag_input: String,
     confirm_delete: Option<u64>,
     test_msg: Arc<Mutex<String>>,
+    model_choices: Arc<Mutex<ablage::ai::ModelChoices>>,
     new_user: (String, String, bool),
     toast: Option<(String, Instant, bool)>,
     want_upload: bool,
@@ -189,6 +190,7 @@ impl App {
             tag_input: String::new(),
             confirm_delete: None,
             test_msg: Arc::new(Mutex::new(String::new())),
+            model_choices: Arc::default(),
             new_user: (String::new(), String::new(), false),
             toast: None,
             want_upload: false,
@@ -240,6 +242,8 @@ impl App {
         self.thumb_req.clear();
         self.selected = None;
         self.dirty = None;
+        self.test_msg = Arc::default();
+        self.model_choices = Arc::default();
         self.page = Page::Home;
     }
 
@@ -738,6 +742,38 @@ fn open_path(p: &std::path::Path) {
 
 fn field(ui: &mut egui::Ui, label: &str) {
     ui.label(RichText::new(label).color(MUT));
+}
+
+fn model_dropdown(ui: &mut egui::Ui, name: &str, value: &mut String, choices: &[String], default: &str, empty: &str) {
+    let id = ui.make_persistent_id(name);
+    let mut custom = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let mut options = choices.to_vec();
+    options.extend([value.clone(), default.to_string()]);
+    options.retain(|name| !name.is_empty());
+    options.sort_unstable();
+    options.dedup();
+    ui.vertical(|ui| {
+        let label = if custom { "Eigene Modell-ID" } else if value.is_empty() { empty } else { value.as_str() };
+        egui::ComboBox::from_id_salt(name).selected_text(label).width(260.0).show_ui(ui, |ui| {
+            if ui.selectable_label(!custom && value.is_empty(), empty).clicked() {
+                value.clear();
+                custom = false;
+            }
+            for option in options {
+                if ui.selectable_label(!custom && *value == option, &option).clicked() {
+                    *value = option;
+                    custom = false;
+                }
+            }
+            if ui.selectable_label(custom, "Eigene Modell-ID …").clicked() {
+                custom = true;
+            }
+        });
+        if custom {
+            ui.add(TextEdit::singleline(value).hint_text("Modell-ID eingeben").desired_width(260.0));
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, custom));
 }
 
 // ---------------------------------------------------------------------------
@@ -1697,6 +1733,7 @@ impl App {
         });
         let remote_mode = core.is_remote();
         let client = core.remote.as_ref().map(|r| r.client.clone());
+        let models = self.model_choices.lock().unwrap().clone();
         if remote_mode {
             ui.label(RichText::new("Diese Einstellungen gelten für den Server – Texterkennung, KI und E-Mail-Abruf laufen dort. Gespeicherte Schlüssel und Passwörter werden als •••••• angezeigt.").color(MUT));
             ui.add_space(4.0);
@@ -1772,12 +1809,14 @@ impl App {
                                 ui.add(TextEdit::singleline(&mut s.ocr_key).password(true).hint_text("leer = wie KI-Schlüssel").desired_width(260.0));
                                 ui.end_row();
                                 field(ui, "OCR-Modell");
-                                ui.add(TextEdit::singleline(&mut s.ocr_model).desired_width(260.0));
+                                let choices = if s.ocr_url.trim() == models.ocr_url { models.ocr.as_slice() } else { &[] };
+                                model_dropdown(ui, "ocr_model", &mut s.ocr_model, choices, "mistral-ocr-latest", "Modell auswählen");
                                 ui.end_row();
                             }
                             OcrMode::VisionChat => {
                                 field(ui, "Bildmodell");
-                                ui.add(TextEdit::singleline(&mut s.vision_model).desired_width(260.0));
+                                let choices = if s.base_url.trim() == models.base_url { models.vision.as_slice() } else { &[] };
+                                model_dropdown(ui, "vision_model", &mut s.vision_model, choices, "", "Modell auswählen");
                                 ui.end_row();
                             }
                             OcrMode::Local => {}
@@ -1827,11 +1866,11 @@ impl App {
                             ui.label("Minuten");
                         });
                         ui.end_row();
-                        field(ui, "Besitzer");
+                        field(ui, "Ersatzbesitzer");
                         ui.add(TextEdit::singleline(&mut s.mail_owner).hint_text("leer = für alle").desired_width(160.0));
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Ungelesene Mails werden abgerufen, PDF- und Bild-Anhänge übernommen und die Mails als gelesen markiert.").color(MUT).size(12.0));
+                    ui.label(RichText::new("PDF- und Bildanhänge gehen an das Konto mit passender Absenderadresse. E-Mail-Adressen kannst du im Browser unter Familie & Speicher hinterlegen.").color(MUT).size(12.0));
                 });
 
                 // right column
@@ -1862,10 +1901,11 @@ impl App {
                         ui.add(TextEdit::singleline(&mut s.api_key).password(true).hint_text("nicht nötig bei Ollama").desired_width(260.0));
                         ui.end_row();
                         field(ui, "Modell");
-                        ui.add(TextEdit::singleline(&mut s.model).desired_width(260.0));
+                        let choices = if s.base_url.trim() == models.base_url { models.chat.as_slice() } else { &[] };
+                        model_dropdown(ui, "model", &mut s.model, choices, s.provider.default_model(), "Modell auswählen");
                         ui.end_row();
                         field(ui, "Assistent-Modell");
-                        ui.add(TextEdit::singleline(&mut s.chat_model).hint_text("leer = wie oben").desired_width(260.0));
+                        model_dropdown(ui, "chat_model", &mut s.chat_model, choices, "", "Wie Zuordnung");
                         ui.end_row();
                         field(ui, "Sprache");
                         ui.add(TextEdit::singleline(&mut s.language).desired_width(160.0));
@@ -1882,23 +1922,29 @@ impl App {
                             .desired_width(f32::INFINITY),
                     );
                     ui.horizontal(|ui| {
-                        if ui.button("Verbindung testen").clicked() {
-                            let (url, key) = (s.base_url.clone(), s.api_key.clone());
+                        let loading = self.test_msg.lock().unwrap().as_str() == "Lade Modelle …";
+                        let button = ui.add_enabled(!loading, egui::Button::new("Modelle laden"));
+                        if remote_mode {
+                            button.clone().on_hover_text("Änderungen an Adresse und Schlüssel zuerst speichern.");
+                        }
+                        if button.clicked() {
+                            let settings = s.clone();
                             let msg = self.test_msg.clone();
-                            *msg.lock().unwrap() = "Teste …".into();
+                            let choices = self.model_choices.clone();
+                            *msg.lock().unwrap() = "Lade Modelle …".into();
                             let ctx = ui.ctx().clone();
                             let client = client.clone();
                             std::thread::spawn(move || {
-                                // when connected, the server tests with its own (saved) key
                                 let r = match client {
-                                    Some(c) => c.send("POST", "/api/test-ai", &serde_json::json!({})).and_then(|v| {
-                                        let m = v["message"].as_str().unwrap_or("").to_string();
-                                        if v["ok"].as_bool().unwrap_or(false) { Ok(format!("Server: {m}")) } else { Err(format!("Server: {m}")) }
-                                    }),
-                                    None => ablage::ai::test_connection(&url, &key),
+                                    Some(c) => c.get("/api/ai/models").and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())),
+                                    None => Ok(ablage::ai::model_choices(&settings)),
                                 };
                                 *msg.lock().unwrap() = match r {
-                                    Ok(m) => format!("✔ {m}"),
+                                    Ok(m) => {
+                                        let status = if m.errors.is_empty() { "✔ Modellliste geladen".into() } else { format!("✘ {}", m.errors.join(" · ")) };
+                                        *choices.lock().unwrap() = m;
+                                        status
+                                    }
                                     Err(e) => format!("✘ {e}"),
                                 };
                                 ctx.request_repaint();

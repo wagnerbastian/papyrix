@@ -3,6 +3,7 @@
 
 use crate::ai;
 use crate::model::{Document, Library, Settings, Status};
+use crate::storage::{available_path, for_owner, move_file, remove_empty_dirs};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,7 +46,7 @@ impl Core {
         let storage = settings.storage();
         let lib = Library::load(&storage);
         let lib_mtime = mtime(&Library::file_path(&storage));
-        Core {
+        let mut core = Core {
             settings,
             lib,
             lib_mtime,
@@ -59,7 +60,9 @@ impl Core {
             remote: None,
             editing: false,
             stopped: false,
-        }
+        };
+        core.persist_library(false);
+        core
     }
 
     /// A core that mirrors an Ablage server instead of a local folder.
@@ -129,13 +132,23 @@ impl Core {
             self.poke();
             return;
         }
-        let storage = self.storage();
-        match self.lib.save(&storage) {
-            Ok(()) => self.lib_mtime = mtime(&Library::file_path(&storage)),
-            Err(e) => self.log(format!("Speichern fehlgeschlagen: {e}"), true),
-        }
+        self.persist_library(true);
         self.lib_version += 1;
         self.poke();
+    }
+
+    fn persist_library(&mut self, force: bool) {
+        let storage = self.storage();
+        let busy = self.busy.as_ref().map(|(id, _)| *id);
+        let (saved, errors) = crate::storage::save_library(&mut self.lib, &storage, busy, force);
+        match saved {
+            Ok(true) => self.lib_mtime = mtime(&Library::file_path(&storage)),
+            Ok(false) => {}
+            Err(e) => self.log(format!("Speichern fehlgeschlagen: {e}"), true),
+        }
+        for error in errors {
+            self.log(error, true);
+        }
     }
 
     /// Picks up changes another instance (server, MCP, second PC) wrote.
@@ -159,6 +172,7 @@ impl Core {
         self.settings.storage_dir = dir.to_string();
         self.lib = Library::load(&self.storage());
         self.lib_mtime = mtime(&Library::file_path(&self.storage()));
+        self.persist_library(false);
         let _ = self.settings.save();
         self.log(format!("Ablage-Ordner: {dir}"), false);
     }
@@ -229,7 +243,7 @@ impl Core {
         }
         self.reload_if_changed();
         let storage = self.storage();
-        let r = self.lib.import_file(&storage, path, move_file, viewer);
+        let r = self.lib.import_file(&storage, path, move_file, viewer, self.settings.default_private);
         match &r {
             Ok(id) => {
                 let name = self.lib.doc(*id).map(|d| d.original_name.clone()).unwrap_or_default();
@@ -270,11 +284,10 @@ impl Core {
         self.reload_if_changed();
         let storage = self.storage();
         if let Some(mut d) = self.lib.doc(id).cloned() {
-            let trash = storage.join("_papierkorb");
-            let _ = std::fs::create_dir_all(&trash);
             let name = Path::new(&d.file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let rel = format!("_papierkorb/{}_{}", d.id, name);
-            if std::fs::rename(storage.join(&d.file), storage.join(&rel)).is_ok() {
+            let pref = for_owner(&d.owner, &format!("_papierkorb/{}_{}", d.id, name));
+            let rel = available_path(&storage, pref, &d.file);
+            if move_file(&storage, &d.file, &rel).is_ok() {
                 remove_empty_dirs(&storage, &storage.join(&d.file));
                 d.file = rel;
             }
@@ -295,14 +308,15 @@ impl Core {
         self.reload_if_changed();
         let storage = self.storage();
         let pos = self.lib.trash.iter().position(|d| d.id == id).ok_or("Nicht im Papierkorb")?;
-        let mut d = self.lib.trash.remove(pos);
-        let name = Path::new(&d.file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let name = name.strip_prefix(&format!("{id}_")).unwrap_or(&name).to_string();
-        let rel = format!("_eingang/{id}_{name}");
-        let _ = std::fs::create_dir_all(storage.join("_eingang"));
-        if std::fs::rename(storage.join(&d.file), storage.join(&rel)).is_ok() {
-            d.file = rel;
+        let d = &self.lib.trash[pos];
+        let pref = for_owner(&d.owner, &format!("_eingang/{id}_{}", crate::model::sanitize(&d.original_name)));
+        let rel = available_path(&storage, pref, &d.file);
+        move_file(&storage, &d.file, &rel).map_err(|e| e.to_string())?;
+        if rel != d.file {
+            remove_empty_dirs(&storage, &storage.join(&d.file));
         }
+        let mut d = self.lib.trash.remove(pos);
+        d.file = rel;
         d.deleted.clear();
         let title = d.title.clone();
         self.lib.documents.push(d);
@@ -319,10 +333,11 @@ impl Core {
         let Some(pos) = self.lib.trash.iter().position(|d| d.id == id) else { return };
         let d = self.lib.trash.remove(pos);
         let _ = std::fs::remove_file(storage.join(&d.file));
+        remove_empty_dirs(&storage, &storage.join(&d.file));
         for v in &d.versions {
             let _ = std::fs::remove_file(storage.join(&v.file));
+            remove_empty_dirs(&storage, &storage.join(&v.file));
         }
-        let _ = std::fs::remove_dir(storage.join(".versionen").join(id.to_string()));
         let _ = std::fs::remove_file(thumb_path(&storage, id));
         self.log(format!("Endgültig gelöscht: {}", d.title), false);
         self.save();
@@ -348,11 +363,15 @@ impl Core {
         let storage = self.storage();
         let new = self.lib.doc(new_id).cloned().ok_or("Neues Dokument fehlt")?;
         let old = self.lib.doc(old_id).cloned().ok_or("Das ältere Dokument gibt es nicht mehr")?;
-        let dir = format!(".versionen/{old_id}");
-        std::fs::create_dir_all(storage.join(&dir)).map_err(|e| e.to_string())?;
+        let dir = for_owner(&old.owner, &format!(".versionen/{old_id}"));
         let fname = Path::new(&old.file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let vrel = format!("{dir}/{}_{fname}", old.versions.len() + 1);
-        std::fs::rename(storage.join(&old.file), storage.join(&vrel)).map_err(|e| format!("Alte Fassung nicht verschiebbar: {e}"))?;
+        let vrel = available_path(&storage, format!("{dir}/{}_{fname}", old.versions.len() + 1), "");
+        let mut current = new.file.clone();
+        if !new.owner.eq_ignore_ascii_case(&old.owner) {
+            let pref = for_owner(&old.owner, &format!("_eingang/{new_id}_{}", crate::model::sanitize(&new.original_name)));
+            current = available_path(&storage, pref, &new.file);
+        }
+        move_pair(&storage, &old.file, &vrel, &new.file, &current)?;
         remove_empty_dirs(&storage, &storage.join(&old.file));
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         {
@@ -365,7 +384,7 @@ impl Core {
                 size: old.size,
                 source: old.source.clone(),
             });
-            d.file = new.file.clone();
+            d.file = current;
             d.hash = new.hash.clone();
             d.size = new.size;
             d.original_name = new.original_name.clone();
@@ -398,16 +417,12 @@ impl Core {
         let storage = self.storage();
         let d = self.lib.doc(id).cloned().ok_or("Nicht gefunden")?;
         let v = d.versions.get(n).cloned().ok_or("Diese Version gibt es nicht")?;
-        let dir = format!(".versionen/{id}");
+        let dir = for_owner(&d.owner, &format!(".versionen/{id}"));
         let fname = Path::new(&d.file).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        let cur_rel = format!("{dir}/{}_{fname}", d.versions.len() + 1);
-        std::fs::create_dir_all(storage.join(&dir)).map_err(|e| e.to_string())?;
-        std::fs::rename(storage.join(&d.file), storage.join(&cur_rel)).map_err(|e| e.to_string())?;
-        remove_empty_dirs(&storage, &storage.join(&d.file));
-        let vname = Path::new(&v.file).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        let back = format!("_eingang/{id}_{}", vname.split_once('_').map(|x| x.1).unwrap_or(&vname));
-        let _ = std::fs::create_dir_all(storage.join("_eingang"));
-        std::fs::rename(storage.join(&v.file), storage.join(&back)).map_err(|e| e.to_string())?;
+        let cur_rel = available_path(&storage, format!("{dir}/{}_{fname}", d.versions.len() + 1), "");
+        let pref = for_owner(&d.owner, &format!("_eingang/{id}_{}", crate::model::sanitize(&v.original_name)));
+        let back = available_path(&storage, pref, &d.file);
+        move_pair(&storage, &d.file, &cur_rel, &v.file, &back)?;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         {
             let doc = self.lib.doc_mut(id).unwrap();
@@ -442,17 +457,14 @@ impl Core {
         let d = self.lib.doc(id).cloned().ok_or("Nicht gefunden")?;
         let v = d.versions.last().cloned().ok_or("Es gibt keine ältere Fassung")?;
         let new_id = self.lib.next_id.max(1);
-        self.lib.next_id = new_id + 1;
-        let _ = std::fs::create_dir_all(storage.join("_eingang"));
         // current file -> own document
-        let new_rel = format!("_eingang/{new_id}_{}", crate::model::sanitize(&d.original_name));
-        std::fs::rename(storage.join(&d.file), storage.join(&new_rel)).map_err(|e| e.to_string())?;
-        remove_empty_dirs(&storage, &storage.join(&d.file));
+        let pref = for_owner(&d.owner, &format!("_eingang/{new_id}_{}", crate::model::sanitize(&d.original_name)));
+        let new_rel = available_path(&storage, pref, "");
         // previous version -> current file again
-        let vname = Path::new(&v.file).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        let back = format!("_eingang/{id}_{}", vname.split_once('_').map(|x| x.1).unwrap_or(&vname));
-        std::fs::rename(storage.join(&v.file), storage.join(&back)).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir(storage.join(".versionen").join(id.to_string()));
+        let pref = for_owner(&d.owner, &format!("_eingang/{id}_{}", crate::model::sanitize(&v.original_name)));
+        let back = available_path(&storage, pref, &d.file);
+        move_pair(&storage, &d.file, &new_rel, &v.file, &back)?;
+        self.lib.next_id = new_id + 1;
         let stem = Path::new(&d.original_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         self.lib.documents.push(Document {
             id: new_id,
@@ -521,15 +533,17 @@ impl Core {
     }
 }
 
-/// Removes folders that became empty after a file moved away (up to the storage folder).
-fn remove_empty_dirs(storage: &Path, moved_file: &Path) {
-    let mut dir = moved_file.parent().map(|p| p.to_path_buf());
-    while let Some(d) = dir {
-        if d == storage || !d.starts_with(storage) || std::fs::remove_dir(&d).is_err() {
-            break;
-        }
-        dir = d.parent().map(|p| p.to_path_buf());
+fn move_pair(storage: &Path, first: &str, first_dest: &str, second: &str, second_dest: &str) -> Result<(), String> {
+    move_file(storage, first, first_dest).map_err(|e| e.to_string())?;
+    if let Err(e) = move_file(storage, second, second_dest) {
+        move_file(storage, first_dest, first).map_err(|rollback| format!("{e}; Rückgängig fehlgeschlagen: {rollback}"))?;
+        return Err(e.to_string());
     }
+    remove_empty_dirs(storage, &storage.join(first));
+    if second != second_dest {
+        remove_empty_dirs(storage, &storage.join(second));
+    }
+    Ok(())
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {

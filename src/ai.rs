@@ -2,7 +2,7 @@
 
 use crate::model::{OcrMode, Settings};
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -34,21 +34,111 @@ fn post_json(url: &str, key: &str, body: &Value) -> Result<Value, String> {
     }
 }
 
-/// Checks that the endpoint answers and the key is accepted.
-pub fn test_connection(base_url: &str, key: &str) -> Result<String, String> {
-    let mut req = agent().get(&join_url(base_url, "models"));
+fn get_models(base_url: &str, key: &str) -> Result<Vec<Value>, String> {
+    let mut req = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(12))
+        .redirects(0)
+        .build()
+        .get(&join_url(base_url.trim(), "models"));
     if !key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", key.trim()));
     }
     match req.call() {
         Ok(resp) => {
-            let v: Value = resp.into_json().unwrap_or(Value::Null);
-            let n = v["data"].as_array().map(|a| a.len()).unwrap_or(0);
-            Ok(format!("Verbunden – {n} Modelle verfügbar"))
+            let mut v: Value = resp.into_json().map_err(|e| format!("Modellliste unlesbar: {e}"))?;
+            match v["data"].take() {
+                Value::Array(models) => Ok(models),
+                _ => Err("Der Endpunkt liefert keine Modellliste.".into()),
+            }
         }
         Err(ureq::Error::Status(code, _)) => Err(format!("Endpunkt antwortet mit HTTP {code} (Schlüssel prüfen)")),
         Err(e) => Err(format!("Keine Verbindung: {e}")),
     }
+}
+
+/// Checks that the endpoint answers and the key is accepted.
+pub fn test_connection(base_url: &str, key: &str) -> Result<String, String> {
+    get_models(base_url, key).map(|models| format!("Verbunden – {} Modelle verfügbar", models.len()))
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct ModelChoices {
+    pub base_url: String,
+    pub ocr_url: String,
+    pub chat: Vec<String>,
+    pub vision: Vec<String>,
+    pub ocr: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn model_names(models: &[Value], compatible: impl Fn(&Value) -> bool) -> Vec<String> {
+    let mut names = Vec::new();
+    for model in models.iter().filter(|model| compatible(model)) {
+        let aliases = model["aliases"].as_array().into_iter().flatten();
+        names.extend(std::iter::once(&model["id"]).chain(aliases).filter_map(Value::as_str)
+            .filter(|name| !name.trim().is_empty()).map(str::to_owned));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+pub fn model_choices(settings: &Settings) -> ModelChoices {
+    let mut result = ModelChoices {
+        base_url: settings.base_url.trim().into(),
+        ocr_url: settings.ocr_url.trim().into(),
+        ..Default::default()
+    };
+    let models = get_models(&result.base_url, &settings.api_key);
+    match &models {
+        Ok(models) => {
+            result.chat = model_names(models, |m| m["capabilities"]["completion_chat"].as_bool() != Some(false));
+            result.vision = model_names(models, |m| m["capabilities"]["vision"].as_bool() != Some(false));
+        }
+        Err(e) => result.errors.push(format!("KI-Modelle: {e}")),
+    }
+    if settings.ocr_mode == OcrMode::MistralOcr {
+        let separate;
+        let models = if result.base_url.trim_end_matches('/') == result.ocr_url.trim_end_matches('/')
+            && settings.api_key.trim() == settings.effective_ocr_key().trim()
+        {
+            &models
+        } else {
+            separate = get_models(&result.ocr_url, settings.effective_ocr_key());
+            &separate
+        };
+        match models {
+            Ok(models) => {
+                result.ocr = model_names(models, |m| m["capabilities"]["ocr"].as_bool()
+                    .unwrap_or_else(|| m["id"].as_str().is_some_and(|id| id.to_ascii_lowercase().contains("ocr"))));
+            }
+            Err(e) => result.errors.push(format!("OCR-Modelle: {e}")),
+        }
+    }
+    result
+}
+
+fn post_completion(body: &mut Value, mut send: impl FnMut(&Value) -> Result<Value, String>) -> Result<Value, String> {
+    loop {
+        // Use the provider's temperature when it is controlled by reasoning effort.
+        match send(body) {
+            Err(e) if e.starts_with("HTTP 400:") && e.contains("temperature") && e.contains("reasoning_effort")
+                && body.as_object_mut().unwrap().remove("temperature").is_some() => {}
+            Err(e) if e.starts_with("HTTP 4")
+                && body.as_object_mut().unwrap().remove("response_format").is_some() => {}
+            result => return result,
+        }
+    }
+}
+
+fn message_text(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    let text: String = content.as_array()?.iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str()).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 pub fn chat(settings: &Settings, model: &str, messages: Value, json_mode: bool) -> Result<String, String> {
@@ -57,30 +147,22 @@ pub fn chat(settings: &Settings, model: &str, messages: Value, json_mode: bool) 
     if json_mode {
         body["response_format"] = json!({ "type": "json_object" });
     }
-    let v = match post_json(&url, &settings.api_key, &body) {
-        Ok(v) => v,
-        Err(e) if json_mode && e.starts_with("HTTP 4") => {
-            // Some servers don't support response_format; try once more without it.
-            body.as_object_mut().unwrap().remove("response_format");
-            post_json(&url, &settings.api_key, &body)?
-        }
-        Err(e) => return Err(e),
-    };
-    v["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Leere Antwort vom Modell".to_string())
+    let v = post_completion(&mut body, |body| post_json(&url, &settings.api_key, body))?;
+    message_text(&v["choices"][0]["message"]["content"]).ok_or_else(|| "Leere Antwort vom Modell".into())
 }
 
 /// One step of a tool-using chat: returns the assistant message (may contain `tool_calls`).
 pub fn chat_step(settings: &Settings, messages: &Value, tools: &Value) -> Result<Value, String> {
     let model = if settings.chat_model.trim().is_empty() { settings.model.trim() } else { settings.chat_model.trim() };
     let url = join_url(&settings.base_url, "chat/completions");
-    let body = json!({ "model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.2 });
-    let v = post_json(&url, &settings.api_key, &body)?;
-    let msg = v["choices"][0]["message"].clone();
+    let mut body = json!({ "model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.2 });
+    let v = post_completion(&mut body, |body| post_json(&url, &settings.api_key, body))?;
+    let mut msg = v["choices"][0]["message"].clone();
     if msg.is_null() {
         return Err("Leere Antwort vom Modell".into());
+    }
+    if msg["content"].is_array() {
+        msg["content"] = json!(message_text(&msg["content"]));
     }
     Ok(msg)
 }
@@ -365,4 +447,57 @@ Vorhandene Korrespondenten: {corrs:?}\n{extra}",
     }
     c.deadlines.truncate(6);
     Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_temperature_error_retries_without_losing_other_options() {
+        for options in [json!({"response_format": {"type": "json_object"}}), json!({"tools": [], "tool_choice": "auto"})] {
+            let mut body = options.clone();
+            body["temperature"] = json!(0.1);
+            body["model"] = json!("mistral-5-flash");
+            let mut attempts = 0;
+            let response = post_completion(&mut body, |request| {
+                attempts += 1;
+                assert_eq!(request["model"], "mistral-5-flash");
+                for (key, value) in options.as_object().unwrap() {
+                    assert_eq!(&request[key], value);
+                }
+                if attempts == 1 {
+                    assert_eq!(request["temperature"], 0.1);
+                    return Err(r#"HTTP 400: {"message":"temperature is controlled by reasoning_effort for this model; omit it or use 1.0.","code":"3051"}"#.into());
+                }
+                assert!(request.get("temperature").is_none());
+                Ok(json!({"ok": true}))
+            }).unwrap();
+            assert_eq!(response["ok"], true);
+            assert_eq!(attempts, 2);
+        }
+    }
+
+    #[test]
+    fn reasoning_content_returns_only_the_answer_text() {
+        assert_eq!(message_text(&json!([
+            {"type": "thinking", "thinking": [{"type": "text", "text": "Interne Überlegung"}]},
+            {"type": "text", "text": "{\"titel\":"},
+            {"type": "text", "text": "\"Rechnung\"}"}
+        ])).as_deref(), Some("{\"titel\":\"Rechnung\"}"));
+        assert_eq!(message_text(&json!("Rechnung")).as_deref(), Some("Rechnung"));
+    }
+
+    #[test]
+    fn model_choices_include_unique_ids_and_aliases() {
+        let models = [
+            json!({"id": "flash", "aliases": ["flash-latest", "flash", ""]}),
+            json!({"id": "ocr", "capabilities": {"completion_chat": false}}),
+            json!({"id": "custom", "aliases": ["flash-latest"]}),
+        ];
+        assert_eq!(
+            model_names(&models, |m| m["capabilities"]["completion_chat"].as_bool() != Some(false)),
+            ["custom", "flash", "flash-latest"]
+        );
+    }
 }

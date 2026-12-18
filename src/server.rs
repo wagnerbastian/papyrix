@@ -908,6 +908,7 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
         }
         (Method::Post, ["api", "upload"]) => {
             let name = crate::model::sanitize(q.get("name").map(|s| s.as_str()).unwrap_or("upload.pdf"));
+            let name = if name.trim_matches('.').is_empty() { "upload.pdf".into() } else { name };
             let version_of: u64 = q.get("version_of").and_then(|s| s.parse().ok()).unwrap_or(0);
             if version_of != 0 {
                 let core = shared.lock().unwrap();
@@ -931,13 +932,8 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
             }
             let storage = shared.lock().unwrap().storage();
             let via = q.get("via").cloned().unwrap_or_else(|| "Browser".into());
-            // hands a freshly imported document to the person who uploaded it
-            let claim = |core: &mut crate::engine::Core, id: u64, source: String, merge: u64| {
-                let me = user.clone().unwrap_or_default();
-                let private = core.settings.default_private && !me.is_empty();
+            let mark_upload = |core: &mut crate::engine::Core, id: u64, source: String, merge: u64| {
                 if let Some(d) = core.lib.doc_mut(id) {
-                    d.owner = me;
-                    d.private = private;
                     d.source = source;
                     d.merge_into = merge;
                 }
@@ -977,7 +973,7 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
                 for (f, inner) in &u.files {
                     match core.import_as(f, true, user.as_deref()) {
                         Ok(id) => {
-                            claim(&mut core, id, format!("Hochgeladen ({via}, aus {name})"), 0);
+                            mark_upload(&mut core, id, format!("Hochgeladen ({via}, aus {name})"), 0);
                             if let Some(d) = core.lib.doc_mut(id) {
                                 d.batch = batch.clone();
                             }
@@ -994,18 +990,20 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
                 let _ = std::fs::remove_dir(storage.join("_upload"));
                 return reply_json(req, 200, json!({"zip": true, "ids": ids, "imported": ids.len(), "unchanged": unchanged, "skipped": skipped}));
             }
-            let tmpdir = storage.join("_upload");
-            let _ = std::fs::create_dir_all(&tmpdir);
+            let staging = storage.join("_upload");
+            let tmpdir = staging.join(crate::model::random_token(12));
             let tmp = tmpdir.join(&name);
-            if std::fs::write(&tmp, &data).is_err() {
+            if std::fs::create_dir_all(&tmpdir).and_then(|_| std::fs::write(&tmp, &data)).is_err() {
+                let _ = std::fs::remove_dir_all(&tmpdir);
                 return reply_err(req, 500, "Konnte Datei nicht speichern");
             }
             let mut core = shared.lock().unwrap();
             let r = core.import_as(&tmp, true, user.as_deref());
-            let _ = std::fs::remove_dir(&tmpdir);
+            let _ = std::fs::remove_dir_all(&tmpdir);
+            let _ = std::fs::remove_dir(&staging);
             match r {
                 Ok(id) => {
-                    claim(&mut core, id, format!("Hochgeladen ({via})"), version_of);
+                    mark_upload(&mut core, id, format!("Hochgeladen ({via})"), version_of);
                     core.save();
                     drop(core);
                     reply_json(req, 200, json!({"id": id}))
@@ -1186,6 +1184,10 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
                 Err(e) => reply_json(req, 200, json!({"ok": false, "message": e})),
             }
         }
+        (Method::Get, ["api", "ai", "models"]) if auth.admin => {
+            let s = shared.lock().unwrap().settings.clone();
+            reply_json(req, 200, json!(crate::ai::model_choices(&s)));
+        }
         (Method::Post, ["api", "test-ai"]) if auth.admin => {
             let s = shared.lock().unwrap().settings.clone();
             match crate::ai::test_connection(&s.base_url, &s.api_key) {
@@ -1210,8 +1212,13 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
                 drop(core);
                 return reply_err(req, 409, "Diesen Namen gibt es schon");
             }
+            let email = b["email"].as_str().unwrap_or("").trim();
+            if let Err(e) = check_account_email(&core.settings.users, &name, email) {
+                return reply_err(req, 400, e);
+            }
             let admin = b["admin"].as_bool().unwrap_or(false) || core.settings.users.is_empty();
             let mut u = User::new(&name, pass, admin);
+            u.email = email.to_owned();
             u.reader = b["reader"].as_bool().unwrap_or(false) && !admin;
             u.quota_mb = b["quota_mb"].as_u64().unwrap_or(0);
             core.settings.users.push(u);
@@ -1231,10 +1238,20 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
             let b = body_json(&mut req);
             let mut core = shared.lock().unwrap();
             let admins = core.settings.users.iter().filter(|u| u.admin).count();
-            let Some(u) = core.settings.users.iter_mut().find(|u| u.name == name) else {
+            let Some(index) = core.settings.users.iter().position(|u| u.name == name) else {
                 drop(core);
                 return reply_err(req, 404, "Benutzer nicht gefunden");
             };
+            let email = b["email"].as_str().map(str::trim);
+            if let Some(email) = email {
+                if !core.settings.users[index].sso_sub.is_empty() {
+                    return reply_err(req, 400, "Die E-Mail-Adresse kommt vom Anmeldedienst.");
+                }
+                if let Err(e) = check_account_email(&core.settings.users, &name, email) {
+                    return reply_err(req, 400, e);
+                }
+            }
+            let u = &mut core.settings.users[index];
             if let Some(q) = b["quota_mb"].as_u64() {
                 u.quota_mb = q;
             }
@@ -1259,6 +1276,9 @@ fn handle(shared: &Shared, sessions: &Sessions, mut req: Request) {
                 u.set_password(p);
                 // log the person out everywhere
                 sessions.lock().unwrap().retain(|_, n| n != &name);
+            }
+            if let Some(email) = email {
+                u.email = email.to_owned();
             }
             let _ = core.settings.save();
             core.log(format!("Benutzer geändert: {name}"), false);
@@ -1307,6 +1327,22 @@ fn with_rights(mut v: Value, d: &crate::model::Document, auth: &Auth) -> Value {
     v["can_manage"] = json!(d.manageable_by(auth.user.as_deref(), auth.admin));
     v["can_edit"] = json!(!auth.reader);
     v
+}
+
+fn check_account_email(users: &[User], name: &str, email: &str) -> Result<(), &'static str> {
+    if email.is_empty() {
+        return Ok(());
+    }
+    let valid = email.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+    }) && !email.chars().any(|c| c.is_whitespace() || c.is_control() || "<>,;".contains(c));
+    if !valid {
+        return Err("Bitte eine gültige E-Mail-Adresse eingeben.");
+    }
+    if users.iter().any(|u| u.name != name && u.email.trim().eq_ignore_ascii_case(email)) {
+        return Err("Die E-Mail-Adresse ist bereits einem anderen Konto zugeordnet.");
+    }
+    Ok(())
 }
 
 fn users_json(core: &crate::engine::Core) -> Value {

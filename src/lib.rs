@@ -13,4 +13,5 @@ pub mod remote;
 pub mod pwa;
 pub mod server;
 pub mod sso;
+mod storage;
 pub mod zip;

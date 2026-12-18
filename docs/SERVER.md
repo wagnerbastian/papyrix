@@ -99,6 +99,17 @@ Zertifikat z. B. mit `certbot --nginx -d papyrix.example.de`.
 Alle Einstellungen landen in `/var/lib/papyrix/einstellungen.json`. Die Datei enthält Schlüssel und
 Passwörter: nicht weitergeben, nicht ins Git-Repository legen.
 
+### Ablage pro Benutzer
+
+Dokumente mit Besitzer landen im Speicherordner unter `_benutzer/konto-<name>/`. Darin liegen
+der Eingang, die nach Vorlage einsortierten Dateien, frühere Fassungen und der Papierkorb.
+Freigaben in Papyrix ändern den Speicherort nicht. Dokumente ohne Besitzer liegen weiterhin
+in der gemeinsamen Ablage.
+
+Beim Start übernimmt Papyrix vorhandene Dateien anhand ihres eingetragenen Besitzers. Die
+Ordnerstruktur aus der Ablagevorlage bleibt darunter erhalten. Für direkten Zugriff über ein
+Netzlaufwerk gelten die dort eingerichteten Ordnerberechtigungen.
+
 ## 7. Desktop-App und KI-Assistenten verbinden
 
 - **Desktop-App**: unter „Verbindung, Familie & MCP“ die Server-Adresse, den Namen und das Passwort

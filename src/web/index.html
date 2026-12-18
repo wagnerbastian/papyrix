@@ -680,9 +680,9 @@ async function renderAdmin(m){
    <td data-l="Rolle"><select data-role="${esc(x.name)}" style="width:auto">${[['admin','Verwalter'],['member','Mitglied'],['reader','Leser']].map(([v,l])=>`<option value="${v}" ${(x.admin?'admin':x.reader?'reader':'member')==v?'selected':''}>${l}</option>`).join('')}</select></td>
    <td data-l="Speicher" style="min-width:170px"><div><div class="mut">${sz(x.used_bytes)} von ${sz(x.quota_bytes)}</div><div class="bar ${f>90?'full':''}"><b style="width:${f}%"></b></div></div></td>
    <td data-l="Grenze"><div style="display:flex;gap:6px;align-items:center"><input type="number" min="0.5" step="0.5" value="${(x.quota_bytes/1073741824).toFixed(1)}" data-quota="${esc(x.name)}" style="width:90px"><span class="mut">GB</span></div></td>
-   <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-reset="${esc(x.name)}">${ic('key')}Passwort</button> <button class="btn sm d" data-rmuser="${esc(x.name)}">${ic('trash')}</button></td></tr>`}).join('')||'<tr><td colspan=5>'+empty('users','Noch keine Familienmitglieder','Leg zuerst dich selbst als Verwalter an.')+'</td></tr>'}</table></div>
+   <td style="text-align:right">${x.sso?'':`<button class="btn sm" data-email="${esc(x.name)}">E-Mail</button> `}<button class="btn sm" data-reset="${esc(x.name)}">${ic('key')}Passwort</button> <button class="btn sm d" data-rmuser="${esc(x.name)}">${ic('trash')}</button></td></tr>`}).join('')||'<tr><td colspan=5>'+empty('users','Noch keine Familienmitglieder','Leg zuerst dich selbst als Verwalter an.')+'</td></tr>'}</table></div>
   <div class="grid2" style="margin-top:18px"><div class="card"><h2 style="margin-top:0">${ic('user')}Person hinzufügen</h2>
-   <label class="f">Name</label><input id="un"><label class="f">Passwort (mind. 6 Zeichen)</label><input id="up" type="password">
+   <label class="f">Name</label><input id="un"><label class="f" for="ue">E-Mail-Adresse (optional)</label><input id="ue" type="email"><label class="f">Passwort (mind. 6 Zeichen)</label><input id="up" type="password">
    <label class="f">Rolle</label><select id="ur"><option value="member">Mitglied – eigene Dokumente verwalten</option><option value="reader">Leser – nur ansehen</option><option value="admin">Verwalter – alles einstellen</option></select>
    <p><button class="btn p" id="uadd">Hinzufügen</button></p></div>
   <div class="card"><h2 style="margin-top:0">${ic('shield')}Vorgaben</h2><label class="f">Speicher für neue Personen</label><div style="display:flex;gap:8px;align-items:center"><input type="number" id="dq" min="0.5" step="0.5" value="${(u.default_quota_mb/1024).toFixed(1)}" style="width:120px"><span class="mut">GB</span></div>
@@ -691,27 +691,31 @@ async function renderAdmin(m){
    <button class="btn p" id="dsave">Vorgaben speichern</button></div></div>`;
   m.querySelectorAll('[data-quota]').forEach(i=>i.onchange=async()=>{await post('/api/users/'+encodeURIComponent(i.dataset.quota),{quota_mb:Math.round(parseFloat(i.value)*1024)},'PUT');toast('Speichergrenze geändert');render()});
   m.querySelectorAll('[data-role]').forEach(s=>s.onchange=async()=>{const v=s.value;try{await post('/api/users/'+encodeURIComponent(s.dataset.role),{admin:v=='admin',reader:v=='reader'},'PUT');toast('Rolle geändert')}catch(e){}render()});
+  m.querySelectorAll('[data-email]').forEach(b=>b.onclick=async()=>{const name=b.dataset.email;const email=prompt('E-Mail-Adresse für '+name+' (leer zum Entfernen):',u.users.find(x=>x.name===name)?.email||'');if(email!==null){await post('/api/users/'+encodeURIComponent(name),{email},'PUT');toast('E-Mail-Adresse gespeichert');render()}});
   m.querySelectorAll('[data-reset]').forEach(b=>b.onclick=async()=>{const p=prompt('Neues Passwort für '+b.dataset.reset+' (mind. 6 Zeichen):');if(p){await post('/api/users/'+encodeURIComponent(b.dataset.reset),{password:p},'PUT');toast('Passwort gesetzt')}});
   m.querySelectorAll('[data-rmuser]').forEach(b=>b.onclick=async()=>{if(confirm(b.dataset.rmuser+' entfernen? Die Dokumente bleiben erhalten.')){await api('/api/users/'+encodeURIComponent(b.dataset.rmuser),{method:'DELETE'});render()}});
-  $('#uadd').onclick=async()=>{const r=$('#ur').value;await post('/api/users',{name:$('#un').value,password:$('#up').value,admin:r=='admin',reader:r=='reader'});toast('Person hinzugefügt');render()};
+  $('#uadd').onclick=async()=>{const r=$('#ur').value;await post('/api/users',{name:$('#un').value,email:$('#ue').value,password:$('#up').value,admin:r=='admin',reader:r=='reader'});toast('Person hinzugefügt');render()};
   $('#dsave').onclick=async()=>{await post('/api/family-defaults',{default_quota_mb:Math.round(parseFloat($('#dq').value)*1024),default_private:$('#dp').checked},'PUT');toast('Vorgaben gespeichert');render()};
  }else{const s=await api('/api/settings');
   const f=(k,l,t='text',h='')=>`<label class="f">${l}</label><input data-k="${k}" type="${t}" value="${esc(s[k])}" placeholder="${esc(h)}">`;
   const c=(k,l)=>`<label class="toggle"><input type="checkbox" data-k="${k}" ${s[k]?'checked':''}><s></s>${l}</label>`;
   const sel=(k,l,o)=>`<label class="f">${l}</label><select data-k="${k}">${o.map(([v,t])=>`<option value="${v}" ${s[k]==v?'selected':''}>${t}</option>`).join('')}</select>`;
+  const model=(k,l)=>`<label class="f" for="model-${k}">${l}</label><select id="model-${k}" data-model="${k}"></select><input data-k="${k}" value="${esc(s[k])}" aria-label="Eigene Modell-ID für ${l}" placeholder="Modell-ID eingeben" hidden>`;
   let body='';
   if(adminTab=='ai')body=`<div class="grid2"><div class="card"><h2 style="margin-top:0">${ic('sparkle')}KI-Anbieter</h2>
    ${sel('provider','Anbieter',[['Mistral','Mistral'],['OpenAI','OpenAI'],['Ollama','Ollama (lokal)'],['Custom','Eigener Endpunkt']])}
-   ${f('base_url','Adresse (OpenAI-kompatibel)')}${f('api_key','API-Schlüssel','password')}${f('model','Modell für die Zuordnung')}${f('chat_model','Modell für den Assistenten','text','leer = wie Zuordnung, z. B. mistral-medium-latest')}
+   ${f('base_url','Adresse (OpenAI-kompatibel)')}${f('api_key','API-Schlüssel','password')}${model('model','Modell für die Zuordnung')}${model('chat_model','Modell für den Assistenten')}
    ${c('ai_enabled','KI ordnet Titel, Datum, Korrespondent, Typ und Tags zu')}${c('allow_new_tags','KI darf neue Tags anlegen')}${c('allow_new_correspondents','KI darf neue Korrespondenten anlegen')}
    <label class="f">Zusätzliche Anweisung an die KI</label><textarea data-k="extra_prompt">${esc(s.extra_prompt)}</textarea>
-   <p><button class="btn" id="testai">${ic('check')}Verbindung testen</button></p></div>
+   <p><button class="btn" id="loadmodels">${ic('refresh')}Modelle laden</button></p>
+   <p class="mut" id="modelstatus" role="status">Änderungen an Adresse oder Schlüssel zuerst speichern.</p></div>
    <div class="card"><h2 style="margin-top:0">${ic('doc')}Texterkennung</h2>${sel('ocr_mode','Verfahren',[['MistralOcr','Mistral OCR'],['VisionChat','Bildfähiges Chat-Modell'],['Local','Nur lokal']])}
-   ${f('ocr_url','OCR-Adresse')}${f('ocr_key','OCR-Schlüssel (leer = wie oben)','password')}${f('ocr_model','OCR-Modell')}${f('vision_model','Bildmodell')}${c('prefer_text_layer','Vorhandene PDF-Textebene bevorzugen (spart Kosten)')}</div></div>`;
+   ${f('ocr_url','OCR-Adresse')}${f('ocr_key','OCR-Schlüssel (leer = wie oben)','password')}${model('ocr_model','OCR-Modell')}${model('vision_model','Bildmodell')}${c('prefer_text_layer','Vorhandene PDF-Textebene bevorzugen (spart Kosten)')}</div></div>`;
   if(adminTab=='store')body=`<div class="grid2"><div class="card"><h2 style="margin-top:0">${ic('files')}Einsortieren</h2>${c('filing_enabled','Dateien automatisch in Ordner einsortieren')}${f('filing_template','Ablage-Schema')}
    <p class="mut">Platzhalter: {korrespondent} {typ} {jahr} {monat} {datum} {titel} {tag} {id}</p>${c('auto_process','Neue Dokumente sofort verarbeiten')}</div>
    <div class="card"><h2 style="margin-top:0">${ic('inbox')}Server</h2><p class="mut">Ablage-Ordner: <b>${esc(s.storage_dir)}</b><br>Adresse: <b>${esc(s.server_addr)}</b></p>${f('inbox_dir','Eingangsordner auf dem Server (z. B. Scanner)','text','/srv/scans')}</div></div>`;
-  if(adminTab=='mail')body=`<div class="grid2"><div class="card"><h2 style="margin-top:0">${ic('inbox')}E-Mail-Abruf</h2>${c('mail_enabled','Postfach regelmäßig abrufen')}${f('mail_host','IMAP-Server','text','imap.example.de')}${f('mail_port','Port','number')}${f('mail_user','Benutzer')}${f('mail_pass','Passwort','password')}${f('mail_folder','Ordner')}${f('mail_interval_min','Alle … Minuten','number')}${f('mail_owner','Besitzer der Mail-Dokumente (leer = Familie)')}
+  if(adminTab=='mail')body=`<div class="grid2"><div class="card"><h2 style="margin-top:0">${ic('inbox')}E-Mail-Abruf</h2>${c('mail_enabled','Postfach regelmäßig abrufen')}${f('mail_host','IMAP-Server','text','imap.example.de')}${f('mail_port','Port','number')}${f('mail_user','Benutzer')}${f('mail_pass','Passwort','password')}${f('mail_folder','Ordner')}${f('mail_interval_min','Alle … Minuten','number')}${f('mail_owner','Ersatzbesitzer (leer = Familie)')}
+   <p class="mut">Anhänge gehen an das Konto mit passender Absenderadresse. Ohne eindeutige Übereinstimmung gilt der Ersatzbesitzer. Die Adressen der Konten stehen unter Familie &amp; Speicher.</p>
    <p><button class="btn" id="mailnow">${ic('refresh')}Jetzt abrufen</button></p></div></div>`;
   let bk=null;
   if(adminTab=='backup'){bk=await api('/api/backup');const nas=s.backup_mode!='ordner';
@@ -776,7 +780,37 @@ async function renderAdmin(m){
    $('#btest').onclick=async()=>{await saveS();msg('Teste …',true);const r=await post('/api/backup/test');msg(r.message,r.ok)};
    $('#brun').onclick=async()=>{await saveS();await post('/api/backup/run');toast('Sicherung gestartet');setTimeout(poll,600)};
    if(bk.status.running)setTimeout(poll,2000)}
-  if($('#testai'))$('#testai').onclick=async()=>{toast('Teste …');const r=await post('/api/test-ai');toast(r.message,!r.ok)};
+  if(adminTab=='ai'){
+   const selectors=[...m.querySelectorAll('[data-model]')], button=$('#loadmodels'), status=$('#modelstatus');
+   const field=k=>m.querySelector('[data-k="'+k+'"]');
+   let catalog={};
+   const drawModels=()=>selectors.forEach(select=>{
+    const key=select.dataset.model, input=field(key), current=input.value;
+    const options=key==='ocr_model'
+     ? (field('ocr_url').value.trim()===catalog.ocr_url ? catalog.ocr : [])
+     : (field('base_url').value.trim()===catalog.base_url ? (key==='vision_model'?catalog.vision:catalog.chat) : []);
+    const names=[...new Set([...(options||[]),current,key==='ocr_model'?'mistral-ocr-latest':''].filter(Boolean))].sort();
+    const custom=new Option('Eigene Modell-ID …');
+    select.replaceChildren(new Option(key==='chat_model'?'Wie Zuordnung':'Modell auswählen',''),...names.map(n=>new Option(n,n)),custom);
+    if(input.hidden)select.value=current;
+    else custom.selected=true;
+    select.onchange=()=>{
+     input.hidden=select.selectedOptions[0]!==custom;
+     if(input.hidden)input.value=select.value;
+     else input.focus();
+    };
+   });
+   drawModels();
+   for(const key of ['base_url','ocr_url'])field(key).addEventListener('change',drawModels);
+   button.onclick=async()=>{
+    button.disabled=true;status.textContent='Lade Modelle …';
+    try{
+     catalog=await api('/api/ai/models');drawModels();
+     status.textContent=catalog.errors.length?catalog.errors.join(' · '):'Modellliste geladen. Änderungen an Adresse oder Schlüssel zuerst speichern.';
+    }catch(e){status.textContent='Modellliste konnte nicht geladen werden.'}
+    finally{button.disabled=false}
+   };
+  }
   if($('#mailnow'))$('#mailnow').onclick=async()=>{await post('/api/mail/fetch');toast('Abruf gestartet – Ergebnis im Eingang')};
  }
  m.querySelectorAll('[data-tab]').forEach(a=>a.onclick=()=>{adminTab=a.dataset.tab;render()});
